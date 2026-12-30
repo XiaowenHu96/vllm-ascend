@@ -108,14 +108,6 @@ def main():
             run_case(llm, args, case, identity)
     finally:
         llm.llm_engine.engine_core.shutdown()
-        if not record:
-            from vllm.distributed import parallel_state
-
-            from vllm_ascend.distributed.parallel_state import destroy_ascend_model_parallel
-
-            destroy_ascend_model_parallel()
-            parallel_state.destroy_model_parallel()
-            parallel_state.destroy_distributed_environment()
 
 
 if __name__ == "__main__":

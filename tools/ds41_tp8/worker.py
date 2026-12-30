@@ -46,7 +46,12 @@ class CaptureWorker(NPUWorker):
         s.steps.clear()
         s.trace = Trace(Path(path), mode, rtol=rtol, atol=atol) if mode != "bypass" else None
         self._hooks = []
-        for i, layer in enumerate(self.get_model().model.layers):
+        # The Flash checkpoint can expose a vision wrapper for text-only requests.
+        model = self.get_model()
+        layers = getattr(model, "language_model", model).model.layers
+        if len(layers) != 40:
+            raise RuntimeError(f"Expected the 40-layer Flash decoder, got {len(layers)} layers")
+        for i, layer in enumerate(layers):
             for name, module in (("attention", layer.self_attn), ("moe", layer.mlp)):
                 self._hooks.append(module.register_forward_pre_hook(partial(self._mark, f"L{i}/{name}")))
         s.active = True
