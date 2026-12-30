@@ -79,8 +79,10 @@ def main():
     if not 2 <= args.tokens <= 128:
         parser.error("use 2 to 128 tokens to include decode")
     record = args.mode == "record"
-    if not record:
-        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    # Use the managed engine lifecycle even for the single-worker executor.
+    # In-process A5 teardown can leave background compiler threads waiting.
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "1"
+    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
     # Worker bootstrap must be configured before importing vLLM.
     import torch
@@ -107,7 +109,7 @@ def main():
         for case in args.cases:
             run_case(llm, args, case, identity)
     finally:
-        llm.llm_engine.engine_core.shutdown()
+        llm.llm_engine.engine_core.shutdown(timeout=15)
 
 
 if __name__ == "__main__":
