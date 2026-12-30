@@ -1,33 +1,102 @@
 # DeepSeek V4.1 Flash TP8 on one Ascend 950
 
-Run these commands from the checkout root in a compatible vLLM-Ascend environment. The offline runner uses the native 1214 checkpoint, eager execution, TP8, DP1 and PP1 with EP, sequence parallelism, speculative decoding and prefix caching disabled. The runner assumes a compatible A5 FlashInfer TP-MoE package and matching torch-npu. It does not register any production plugin or start a service.
+Use this offline harness to run the native Flash-1214 rank-zero shard and check its contributions at TP8 communication boundaries. It runs in a dedicated worker and leaves production workers unchanged.
 
-## Workflow
+| What you have | Start here | What you can check |
+| --- | --- | --- |
+| CPU and PyTorch | [CPU checks](#cpu-checks) | Run unit tests, or audit an existing capture |
+| One NPU and the checkpoint | [Bypass](#bypass) | Load the shard and exercise the native compute path |
+| One NPU, the checkpoint and a matching capture | [Replay](#replay) | Check the local tensors before restoring each eight-rank result |
+| Eight NPUs and the checkpoint | [Record](#record) | Create a reusable reference for one or more cases |
 
-Mount the model read-only. Set `MODEL` to its directory and `CAPTURE` to an absolute directory outside Git. The runner and worker processes must see the same files. Give the directory the same access controls as the checkpoint. Captures include activations and logits.
+The repository contains code and deterministic prompt generators. **Checkpoints and reference captures are private.** Obtain a matching capture through an authorized channel or make one with eight cards. Bypass alone cannot produce a correctness reference.
 
-Expose exactly one idle NPU for bypass.
-
-```bash
-python -m tools.ds41_tp8.run bypass --model "$MODEL" --cases short mixed
-```
-
-The single worker uses real singleton process groups. Only its TP coordinator reports eight logical ranks during model construction and execution. The worker loads rank zero's real shards. An AllReduce returns a copy of the local partial sum. An AllGather repeats the rank-zero slice on the requested axis. Token IDs in this mode have no accuracy meaning. The tests do not measure TPOT.
-
-Expose eight idle NPUs for recording. Use a fresh capture directory.
+## Get the tools
 
 ```bash
-python -m tools.ds41_tp8.run record --model "$MODEL" --directory "$CAPTURE"
+git clone --depth 1 --branch ds41-tp8-mock https://github.com/XiaowenHu96/vllm-ascend.git
+cd vllm-ascend
+python -m tools.ds41_tp8.run --help
 ```
 
-Copy the complete directory to the replay host. Expose one idle NPU for replay. The final command runs on CPU with just PyTorch.
+### CPU checks
+
+From the checkout root, run the tests with CPU PyTorch. These tests use temporary synthetic tensors and need no model, capture or vLLM installation.
 
 ```bash
-python -m tools.ds41_tp8.run replay --model "$MODEL" --directory "$CAPTURE"
-python -m tools.ds41_tp8.verify "$CAPTURE"
+python -m unittest discover -s tools/ds41_tp8 -v
 ```
 
-Use `--cases` to select the same cases for a smaller run. The default requests five tokens, comprising one sample from prefill and four decode steps. Choose the same `--tokens` at capture and replay. Re-record after changing the checkpoint, prompt IDs, batch composition, scheduling or token count. Keep the weight files immutable. The runner compares the config and index digests and exact token IDs. The index digest does not authenticate shard contents.
+If you have a trusted capture, point `CAPTURE` at the parent of the case directories. Check a single case before reserving a device. Omit `--cases short` to check all five cases when available.
+
+```bash
+export CAPTURE=/data/private/tp8-reference
+python -m tools.ds41_tp8.verify "${CAPTURE:?}" --cases short
+```
+
+A default short capture has five steps and 420 events. The CPU audit checks the saved structure and tensor invariants. It does not run model inference. Verify file checksums separately after copying records.
+
+## Device setup
+
+Use an Ascend 950 (A5) container with a working native DeepSeek V4.1 Flash-1214 TP8 installation. Mount your authorized checkpoint read-only. Expose exactly the device count for the chosen mode. Set the paths **inside the container** so the launcher and workers see the same files.
+
+```bash
+umask 077
+export MODEL=/models/DeepSeek-V4.1-Flash-1214
+export CAPTURE=/data/private/tp8-reference
+```
+
+This branch builds on [vLLM-Ascend PR #26202 at b6e720ba](https://github.com/vllm-project/vllm-ascend/commit/b6e720bae8e73e2b0e7a5a46ef5607238a83222c). The reference run used vLLM `770a0d5e`, vLLM-Ascend `86f638ed` with the PR runtime changes, Python 3.12.13, torch 2.13.0, torch-npu 2.13.0.post1 and CANN 9.3.0.P036. It also used FlashInfer Ascend A5 with the TP-MoE fused MLP package. Make sure its vendor directory is on `ASCEND_CUSTOM_OPP_PATH` before CANN initializes.
+
+Use the checkout root if the plugin was built there. With a compatible prebuilt plugin, copy **only** `tools/ds41_tp8` into a fresh working directory under `tools/` and run from that directory. This keeps an unbuilt checkout from shadowing the installed plugin.
+
+```bash
+# Optional, from the checkout root in a preconfigured container
+RUN_DIR=$(mktemp -d)
+mkdir "$RUN_DIR/tools"
+cp -R tools/ds41_tp8 "$RUN_DIR/tools/"
+cd "$RUN_DIR"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+python -c 'import vllm_ascend; print(vllm_ascend.__file__)'
+```
+
+### Bypass
+
+Expose one NPU. Start with a short request and an eight-request batch.
+
+```bash
+python -m tools.ds41_tp8.run bypass --model "${MODEL:?}" --cases short mixed
+```
+
+The worker creates real single-process groups. Its TP coordinator reports eight logical ranks during model construction and execution. AllReduce returns a copy of the local partial sum. AllGather repeats the rank-zero slice on the requested axis. Generated IDs in this mode have no accuracy meaning.
+
+### Replay
+
+Expose one NPU. Mount the existing reference read-only. Use zero tolerances for a native baseline.
+
+```bash
+python -m tools.ds41_tp8.run replay --model "${MODEL:?}" --directory "${CAPTURE:?}" \
+    --cases short --rtol 0 --atol 0
+```
+
+Look for `PASS replay short` and `exact_events` equal to 420 with the default five tokens. Remove `--cases short` to replay all five cases. The reference run matched 2,100 of 2,100 local contributions across the full set.
+
+A failure such as `step1/L3/attention/sum` identifies the first Decode step, layer 3 and the local Attention output before AllReduce. Replay checks the local tensor **before** returning the recorded sum or gathered tensor. The default tolerances are elementwise `--rtol 0.01 --atol 0.01`. They do not implement a relative L2 threshold.
+
+### Record
+
+Expose eight NPUs and set `CAPTURE` to a fresh, absolute, writable path outside Git. Protect captures like the checkpoint because they contain activations and logits. The five default cases used about 3.11 GiB on disk.
+
+```bash
+python -m tools.ds41_tp8.run record --model "${MODEL:?}" --directory "${CAPTURE:?}"
+python -m tools.ds41_tp8.verify "${CAPTURE:?}"
+```
+
+For a smaller run append `--cases short` to both commands. Keep the complete case directories together. To reuse a recording, supply the same `--tokens` and select only recorded cases.
+
+## Inputs and scope
+
+The [runner](run.py) uses eager text inference, TP8, DP1 and PP1 with EP, sequence parallelism, speculative decoding and prefix caching disabled. [Fixed English prompts](cases.py) are tokenized and truncated to the requested lengths. One Prefill produces the first greedy sample and four Decode steps produce the rest by default.
 
 | Case | Prompt lengths | What to check |
 | --- | --- | --- |
@@ -37,14 +106,8 @@ Use `--cases` to select the same cases for a smaller run. The default requests f
 | mixed | 7, 15, 31, 63, 126, 127, 128, 129 | Eight independent requests with different positions and compression phases |
 | sparse | 1151 | More than 512 compressed positions at a compression ratio of two |
 
-## Evidence
+Re-record after changing prompt IDs, request order, batching, checkpoint, execution path or token count. The runner checks the config and index digests and exact token IDs. The index digest does not authenticate the weight files. Keep the weights immutable and track runtime versions separately.
 
-Each case contains `case.json` with the input IDs, model identifiers, settings, step sizes and greedy output IDs. The worker writes ordered CPU tensor batches to `trace-*.pt` and event counts to `trace.json`. Use complete captures from trusted sources. The Python iterator `tools.ds41_tp8.verify.events` yields the step, site and operation as one name, the local tensor, and the collective result. The checks cover the embedding reduction, two reductions per decoder layer, both Engram gathers and the vocabulary gather. Prefill rebuilds KV and compressor state. There is no separately serialized KV snapshot.
+Each case has a `case.json` with inputs, settings, scheduler steps and output IDs, a `trace.json` with event and shard counts, and ordered `trace-*.pt` files. [verify.events](verify.py) yields each event name, rank-zero tensor and complete TP8 result. Each step covers the embedding reduction, two reductions per decoder layer, two Engram gathers and the final vocabulary gather. Prefill rebuilds cache state.
 
-During replay, each rank-zero input to a collective is compared to the corresponding saved contribution **before** the saved result is returned. Floating point comparisons default to `--rtol 0.01 --atol 0.01`. Set both to zero for strict comparisons. The summary includes an exact event count. Replay checks the output IDs, but the sampled logits include captured values from all ranks. Other ranks' computation, communication ordering across ranks, end-to-end accuracy and latency still require a real TP8 run.
-
-## CPU regression tests
-
-```bash
-python -m unittest discover -s tools/ds41_tp8 -v
-```
+**Limits.** Replay restores the other ranks' contributions and the final gathered logits. Matching token IDs cannot establish end-to-end model accuracy. The harness runs native vLLM-Ascend only. It does not launch MegaKernel, test physical communication on one card or measure TPOT.

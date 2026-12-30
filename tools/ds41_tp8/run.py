@@ -38,7 +38,7 @@ def run_case(llm, args, case, identity):
     spec = {"version": 1, "case": case, "inputs": ids, "max_tokens": args.tokens, **identity}
     manifest = path / "case.json"
     if args.mode == "record":
-        path.mkdir(parents=True, exist_ok=False)
+        path.mkdir(mode=0o700, parents=True, exist_ok=False)
     elif args.mode == "replay":
         expected = json.loads(manifest.read_text())
         if expected["spec"] != spec:
@@ -70,11 +70,11 @@ def run_case(llm, args, case, identity):
     print(f"PASS {args.mode} {case}", flush=True)
 
 
-def main():
+def _parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("bypass", "record", "replay"))
     parser.add_argument("--model", required=True, type=Path)
-    parser.add_argument("--directory", type=Path)
+    parser.add_argument("--directory", type=Path, help="Capture root. Record to an absolute path outside Git.")
     parser.add_argument("--cases", choices=list(CASES), nargs="+", default=list(CASES))
     parser.add_argument("--tokens", type=int, default=5)
     parser.add_argument("--rtol", type=float, default=0.01)
@@ -82,10 +82,26 @@ def main():
     args = parser.parse_args()
     if args.mode != "bypass" and args.directory is None:
         parser.error("--directory is required for record and replay")
+    # An empty shell variable becomes Path(".") and could publish model data with a checkout.
+    if args.mode == "record" and not args.directory.is_absolute():
+        parser.error("record requires an absolute --directory outside Git")
     args.directory = (args.directory or Path.cwd()).resolve()
+    if args.mode == "record":
+        if any((p / ".git").exists() for p in (args.directory, *args.directory.parents)):
+            parser.error("record requires a --directory outside Git")
+        for case in args.cases:
+            if (args.directory / case).exists():
+                parser.error(f"Capture already exists at {args.directory / case}")
     if not 2 <= args.tokens <= 128:
         parser.error("use 2 to 128 tokens to include decode")
+    return args
+
+
+def main():
+    args = _parse_args()
     record = args.mode == "record"
+    if record:
+        os.umask(0o077)
     # Use the managed engine lifecycle even for the single-worker executor.
     # In-process A5 teardown can leave background compiler threads waiting.
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "1"

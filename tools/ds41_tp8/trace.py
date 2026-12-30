@@ -20,6 +20,26 @@ def _snapshot(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
 
 
+def validate_pair(name: str, before: torch.Tensor, after: torch.Tensor) -> None:
+    """Check saved CPU tensors before the result can enter the model."""
+    op = name.rsplit("/", 1)[-1]
+    shape = list(before.shape)
+    axis = None
+    if op.startswith("gather:"):
+        axis = int(op.split(":")[1])
+        if not 0 <= axis < before.ndim:
+            raise ValueError(f"Invalid gather axis at {name}")
+        shape[axis] *= 8
+    elif op != "sum":
+        raise ValueError(f"Unsupported collective at {name}")
+    if after.dtype != before.dtype or list(after.shape) != shape:
+        raise ValueError(f"Invalid result at {name}: got {after.shape} {after.dtype}, expected {shape} {before.dtype}")
+    if not torch.isfinite(before).all() or not torch.isfinite(after).all():
+        raise ValueError(f"Non-finite capture at {name}")
+    if axis is not None and not torch.equal(before, after.narrow(axis, 0, before.shape[axis])):
+        raise ValueError(f"Missing rank-zero slice at {name}")
+
+
 class Trace:
     """Record one case or validate every local contribution before replaying it."""
 
@@ -39,7 +59,7 @@ class Trace:
         self._finished = False
 
         if mode == "record":
-            directory.mkdir(parents=True, exist_ok=True)
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             if self._manifest.exists() or any(directory.glob("trace-*.pt")):
                 raise FileExistsError(f"Trace already exists in {directory}")
         elif mode == "replay":
@@ -82,6 +102,8 @@ class Trace:
                 f"{event} local shape/dtype {tuple(local.shape)} {local.dtype}, "
                 f"expected {tuple(expected.shape)} {expected.dtype}"
             )
+        # Validate the stored pair in its native dtype before any FP32 comparison.
+        validate_pair(name, expected, result)
         actual = local.detach().cpu()
         exact = torch.equal(actual, expected)
         if not exact:
