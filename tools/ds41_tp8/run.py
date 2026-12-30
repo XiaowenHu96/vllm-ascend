@@ -45,11 +45,18 @@ def run_case(llm, args, case, identity):
             raise ValueError(f"Replay inputs, model, or settings differ for {case}")
     start = llm.collective_rpc("start_case", args=(args.mode, str(path), args.rtol, args.atol))[0]
     print(f"BEGIN {case} {start}", flush=True)
-    samples = llm.generate(
-        [{"prompt_token_ids": row} for row in ids],
-        sampling_params=SamplingParams(temperature=0, max_tokens=args.tokens, ignore_eos=True),
-        use_tqdm=False,
-    )
+    # An MP engine can otherwise start prefill while the client is still
+    # submitting the next prompt. Pause scheduling only, keeping all weights.
+    llm.sleep(level=0, mode="keep")
+    try:
+        llm.enqueue(
+            [{"prompt_token_ids": row} for row in ids],
+            sampling_params=SamplingParams(temperature=0, max_tokens=args.tokens, ignore_eos=True),
+            use_tqdm=False,
+        )
+    finally:
+        llm.wake_up(tags=["scheduling"])
+    samples = llm.wait_for_completion(use_tqdm=False)
     stats = llm.collective_rpc("finish_case")[0]
     outputs = [list(sample.outputs[0].token_ids) for sample in samples]
     print(f"RESULT {case} {stats} {outputs}", flush=True)
